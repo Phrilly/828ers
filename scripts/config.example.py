@@ -11,6 +11,18 @@
 EG_USERNAME = "1017311170"           # membership number — safe to commit
 EG_PASSWORD = "YOUR_EG_PASSWORD"     # ← fill in config.py only
 
+# HowdidIdo account details
+HDID_EMAIL      = "you@example.com"
+HDID_PASSWORD   = "YOUR_HDID_PASSWORD"  # ← fill in config.py only
+HDID_COURSE_ID  = "0000"
+
+# Ramsey Golf Club, Isle of Man — used to look up sunrise times from the
+# third-party sunrise-sunset.org API so winter tee-time bookings are not
+# requested before there is enough light to play.
+GOLF_CLUB_LATITUDE  = 54.320663
+GOLF_CLUB_LONGITUDE = -4.387301
+GOLF_CLUB_TZID      = "Europe/Isle_of_Man"
+
 # WordPress MySQL
 DB_HOST     = "localhost"
 DB_PORT     = 3306

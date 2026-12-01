@@ -1,0 +1,133 @@
+import os
+import sys
+import types
+import unittest
+from unittest.mock import patch
+
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SCRIPT_DIR)
+
+
+def install_dependency_stubs() -> None:
+    # Reuse any stub already registered by a sibling test module (test
+    # discovery imports all test files into the same process), adding
+    # only the attributes this module needs rather than clobbering or
+    # being blocked by another module's stub.
+    config = sys.modules.get("config") or types.ModuleType("config")
+    config.__dict__.setdefault("HDID_EMAIL", "test@example.com")
+    config.__dict__.setdefault("HDID_PASSWORD", "unused")
+    config.__dict__.setdefault("HDID_COURSE_ID", "0000")
+    config.__dict__.setdefault("GOLF_CLUB_LATITUDE", 54.320663)
+    config.__dict__.setdefault("GOLF_CLUB_LONGITUDE", -4.387301)
+    config.__dict__.setdefault("GOLF_CLUB_TZID", "Europe/Isle_of_Man")
+    sys.modules["config"] = config
+
+    class RequestException(Exception):
+        pass
+
+    requests = sys.modules.get("requests") or types.ModuleType("requests")
+    requests.__dict__.setdefault("Session", object)
+    requests.__dict__.setdefault("RequestException", RequestException)
+    requests.__dict__.setdefault("get", lambda *args, **kwargs: None)
+    sys.modules["requests"] = requests
+
+    bs4 = sys.modules.get("bs4") or types.ModuleType("bs4")
+    bs4.__dict__.setdefault("BeautifulSoup", object)
+    sys.modules["bs4"] = bs4
+
+
+install_dependency_stubs()
+
+from hdid_booker import fetch_sunrise_time, resolve_target_time, round_up_to_slot
+
+
+class FakeResponse:
+    def __init__(self, json_data, status_code=200):
+        self._json_data = json_data
+        self.status_code = status_code
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise Exception(f"HTTP {self.status_code}")
+
+    def json(self):
+        return self._json_data
+
+
+class RoundUpToSlotTests(unittest.TestCase):
+    def test_sunrise_exactly_on_slot_boundary_returns_that_slot(self) -> None:
+        self.assertEqual(round_up_to_slot(8, 32), 8 * 60 + 32)
+
+    def test_sunrise_between_slots_rounds_up_to_next_slot(self) -> None:
+        # 08:33 is one minute past the 08:32 slot, so it must round up to 08:40,
+        # never down to 08:32 (which would be before sunrise).
+        self.assertEqual(round_up_to_slot(8, 33), 8 * 60 + 40)
+
+    def test_sunrise_before_booking_window_returns_opening_slot(self) -> None:
+        # Summer sunrise (e.g. 05:15) is before the 08:00 booking window opens,
+        # so the earliest slot of the day is returned.
+        self.assertEqual(round_up_to_slot(5, 15), 8 * 60)
+
+    def test_sunrise_just_after_an_hour_rounds_up_to_next_slot(self) -> None:
+        # 09:01 is 61 minutes past 08:00, which is not an exact multiple of 8,
+        # so it must round up to the next slot (09:04), never down to 08:56.
+        self.assertEqual(round_up_to_slot(9, 1), 9 * 60 + 4)
+
+
+class ResolveTargetTimeTests(unittest.TestCase):
+    def test_winter_sunrise_pushes_booking_later_than_default(self) -> None:
+        with patch(
+            "hdid_booker.requests.get",
+            return_value=FakeResponse(
+                {"status": "OK", "results": {"sunrise": "2026-12-15T08:32:02+00:00"}}
+            ),
+        ):
+            self.assertEqual(resolve_target_time("2026-12-15", "08:00"), "08:32")
+
+    def test_summer_sunrise_never_moves_booking_earlier_than_default(self) -> None:
+        with patch(
+            "hdid_booker.requests.get",
+            return_value=FakeResponse(
+                {"status": "OK", "results": {"sunrise": "2026-06-15T05:12:00+01:00"}}
+            ),
+        ):
+            self.assertEqual(resolve_target_time("2026-06-15", "08:32"), "08:32")
+
+    def test_api_failure_falls_back_to_default_time(self) -> None:
+        import requests as requests_module
+
+        with patch(
+            "hdid_booker.requests.get",
+            side_effect=requests_module.RequestException("network down"),
+        ):
+            self.assertEqual(resolve_target_time("2026-12-15", "08:00"), "08:00")
+
+    def test_bad_api_status_falls_back_to_default_time(self) -> None:
+        with patch(
+            "hdid_booker.requests.get",
+            return_value=FakeResponse({"status": "INVALID_DATE"}),
+        ):
+            self.assertEqual(resolve_target_time("2026-12-15", "08:00"), "08:00")
+
+
+class FetchSunriseTimeTests(unittest.TestCase):
+    def test_parses_sunrise_from_successful_response(self) -> None:
+        with patch(
+            "hdid_booker.requests.get",
+            return_value=FakeResponse(
+                {"status": "OK", "results": {"sunrise": "2026-12-15T08:32:02+00:00"}}
+            ),
+        ):
+            self.assertEqual(fetch_sunrise_time("2026-12-15"), (8, 32))
+
+    def test_missing_sunrise_field_returns_none(self) -> None:
+        with patch(
+            "hdid_booker.requests.get",
+            return_value=FakeResponse({"status": "OK", "results": {}}),
+        ):
+            self.assertIsNone(fetch_sunrise_time("2026-12-15"))
+
+
+if __name__ == "__main__":
+    unittest.main()

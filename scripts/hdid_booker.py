@@ -21,6 +21,14 @@ CLUB_BASE = "https://howdidido-whs.clubv1.com"
 PASSPORT  = "https://passport.howdidido.com"
 HDID_BASE = "https://www.howdidido.com"
 
+# Tee sheet booking grid: slots start at 08:00 and recur every 8 minutes
+# (08:00, 08:08, 08:16, ...). Winter tee times are nudged forward to the
+# first slot at/after sunrise, but are never moved earlier than the
+# existing default times below.
+SUNRISE_API_URL              = "https://api.sunrise-sunset.org/json"
+BOOKING_SLOT_START_MINUTES   = 8 * 60  # 08:00
+BOOKING_SLOT_INTERVAL_MINUTES = 8
+
 def _follow_redirects_verbose(session, url, method="GET", data=None, headers=None, max_hops=10):
     extra_headers = headers or {}
     for hop in range(max_hops):
@@ -41,6 +49,89 @@ def _follow_redirects_verbose(session, url, method="GET", data=None, headers=Non
         else:
             return r
     return r
+
+def fetch_sunrise_time(target_date: str) -> "tuple[int, int] | None":
+    """
+    Looks up the sunrise time for the golf club's coordinates on
+    `target_date` using the free third-party sunrise-sunset.org API
+    (no local astronomical calculation is performed).
+
+    Returns (hour, minute) in the club's local time, or None if the
+    lookup fails for any reason, so callers can safely fall back to a
+    default booking time.
+    """
+    params = {
+        "lat":       config.GOLF_CLUB_LATITUDE,
+        "lng":       config.GOLF_CLUB_LONGITUDE,
+        "date":      target_date,
+        "formatted": 0,
+        "tzid":      config.GOLF_CLUB_TZID,
+    }
+
+    try:
+        response = requests.get(SUNRISE_API_URL, params=params, timeout=10)
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        print(f" -> WARNING: Sunrise lookup failed ({exc}). Using default time.")
+        return None
+
+    if payload.get("status") != "OK":
+        print(f" -> WARNING: Sunrise API returned status '{payload.get('status')}'. Using default time.")
+        return None
+
+    sunrise_raw = payload.get("results", {}).get("sunrise")
+    if not sunrise_raw:
+        print(" -> WARNING: Sunrise API response missing 'sunrise' field. Using default time.")
+        return None
+
+    try:
+        sunrise_dt = datetime.fromisoformat(sunrise_raw)
+    except ValueError as exc:
+        print(f" -> WARNING: Could not parse sunrise time '{sunrise_raw}' ({exc}). Using default time.")
+        return None
+
+    return sunrise_dt.hour, sunrise_dt.minute
+
+
+def round_up_to_slot(hour: int, minute: int) -> int:
+    """
+    Rounds a time of day up to the next bookable tee-sheet slot,
+    returning the slot as minutes-since-midnight. Slots start at
+    08:00 and recur every BOOKING_SLOT_INTERVAL_MINUTES minutes.
+    """
+    total_minutes = hour * 60 + minute
+    if total_minutes <= BOOKING_SLOT_START_MINUTES:
+        return BOOKING_SLOT_START_MINUTES
+
+    minutes_past_start = total_minutes - BOOKING_SLOT_START_MINUTES
+    slots_needed = -(-minutes_past_start // BOOKING_SLOT_INTERVAL_MINUTES)  # ceiling division
+    return BOOKING_SLOT_START_MINUTES + slots_needed * BOOKING_SLOT_INTERVAL_MINUTES
+
+
+def resolve_target_time(target_date: str, default_time: str) -> str:
+    """
+    Determines the tee time to request for `target_date`: the later of
+    (a) the default slot already configured for the day, and (b) the
+    first bookable slot at/after that day's sunrise. This only ever
+    moves the booking later than `default_time`, never earlier.
+    """
+    default_hour, default_minute = (int(part) for part in default_time.split(":"))
+    default_total_minutes = default_hour * 60 + default_minute
+
+    sunrise = fetch_sunrise_time(target_date)
+    if sunrise is None:
+        return default_time
+
+    sunrise_hour, sunrise_minute = sunrise
+    sunrise_slot_minutes = round_up_to_slot(sunrise_hour, sunrise_minute)
+
+    print(f" -> Sunrise on {target_date} is {sunrise_hour:02d}:{sunrise_minute:02d} "
+          f"-> nearest slot {sunrise_slot_minutes // 60:02d}:{sunrise_slot_minutes % 60:02d}.")
+
+    final_minutes = max(default_total_minutes, sunrise_slot_minutes)
+    return f"{final_minutes // 60:02d}:{final_minutes % 60:02d}"
+
 
 def hdid_login(target_date):
     session = requests.Session()
@@ -186,13 +277,15 @@ if __name__ == "__main__":
         target_date     = target_date_obj.strftime("%Y-%m-%d")
         is_test         = False
         if args.tuesday:
-            target_time, expected_weekday = "08:32", 1
+            default_time, expected_weekday = "08:32", 1
         else:
-            target_time, expected_weekday = "08:00", 4
+            default_time, expected_weekday = "08:00", 4
 
         if target_date_obj.weekday() != expected_weekday:
             print(f"CRITICAL: Target date {target_date} is not the correct weekday. Aborting.")
             sys.exit(1)
+
+        target_time = resolve_target_time(target_date, default_time)
 
     print(f"=== 828ers Auto-Booker {'[TEST MODE]' if is_test else ''} ===")
     print(f"Targeting: {target_date} @ {target_time}\n")
