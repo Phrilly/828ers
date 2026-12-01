@@ -1265,7 +1265,7 @@ def run_daily_check(
 # ---------------------------------------------------------------------------
 
 
-def check(test_mode=False, backfill_mode=False, preview_mode=False, from_date=None, to_date=None):
+def check(test_mode=False, backfill_mode=False, preview_mode=False, from_date=None, to_date=None, quiet_on_failure=False):
     if backfill_mode:
         check_date_str = "BACKFILL_MODE"
         log.info("=== 828ers EG Check - BACKFILL MODE ===")
@@ -1293,11 +1293,15 @@ def check(test_mode=False, backfill_mode=False, preview_mode=False, from_date=No
     if preview_mode:
         log.info("PREVIEW MODE: England Golf and database data will be read, but no changes will be saved.")
 
+    if quiet_on_failure:
+        log.info("QUIET-ON-FAILURE: failure emails suppressed for this run (retry attempt); "
+                 "failures are still written to the log.")
+
     try:
         session = eg_login()
     except Exception as exc:
         log.error("EG login failed: %s", exc)
-        if not preview_mode:
+        if not preview_mode and not quiet_on_failure:
             send_email(
                 "828ers EG Score Check - LOGIN FAILED",
                 f"Could not log into EG API.\n\n=== RUN LOG ===\n{log_stream.getvalue()}"
@@ -1339,7 +1343,7 @@ def check(test_mode=False, backfill_mode=False, preview_mode=False, from_date=No
 
     except Exception as exc:
         log.error("DB connection or main loop failed: %s", exc)
-        if not preview_mode:
+        if not preview_mode and not quiet_on_failure:
             send_email(
                 "828ers EG Score Check - RUN FAILED",
                 f"An unexpected error occurred during execution.\n\n=== RUN LOG ===\n{log_stream.getvalue()}"
@@ -1431,6 +1435,14 @@ if __name__ == "__main__":
         dest="to_date",
         help="Custom EG check end date (YYYY-MM-DD). Requires --from.",
     )
+    parser.add_argument(
+        "--quiet-on-failure", action="store_true",
+        help=(
+            "Suppress failure emails (login/run failures) for this run. Failures are "
+            "still written to the log. Intended for retry attempts earlier in the "
+            "morning, leaving only the day's final scheduled run to alert by email."
+        ),
+    )
     args = parser.parse_args()
     if args.preview and args.backfill:
         parser.error("--preview cannot be combined with --backfill")
@@ -1444,4 +1456,5 @@ if __name__ == "__main__":
         preview_mode=args.preview,
         from_date=args.from_date,
         to_date=args.to_date,
+        quiet_on_failure=args.quiet_on_failure,
     )
