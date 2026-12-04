@@ -1,6 +1,10 @@
 import sys
 import argparse
+import io
 import time
+import smtplib
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
 import requests
 from bs4 import BeautifulSoup
 from datetime import datetime, timedelta
@@ -28,6 +32,52 @@ HDID_BASE = "https://www.howdidido.com"
 SUNRISE_API_URL              = "https://api.sunrise-sunset.org/json"
 BOOKING_SLOT_START_MINUTES   = 8 * 60  # 08:00
 BOOKING_SLOT_INTERVAL_MINUTES = 8
+
+
+class _TeeStream:
+    """
+    Writes to multiple streams at once, so stdout keeps printing normally
+    (and still lands in the cron log via `>> ... 2>&1`) while a second
+    in-memory copy is captured to include in a failure email.
+    """
+
+    def __init__(self, *streams):
+        self._streams = streams
+
+    def write(self, data):
+        for stream in self._streams:
+            stream.write(data)
+
+    def flush(self):
+        for stream in self._streams:
+            stream.flush()
+
+
+def send_failure_email(subject: str, body: str) -> None:
+    """
+    Emails a booking-failure alert using the same SMTP settings already
+    configured for golf_checker.py. Never raises: a broken mail send
+    must not mask the original booking failure.
+    """
+    try:
+        msg = MIMEMultipart()
+        msg["From"]    = config.EMAIL_FROM
+        msg["To"]      = config.EMAIL_TO
+        msg["Subject"] = subject
+        msg.attach(MIMEText(body, "plain"))
+
+        recipients = [addr.strip() for addr in config.EMAIL_TO.split(",")]
+
+        with smtplib.SMTP(config.SMTP_HOST, config.SMTP_PORT, timeout=15) as smtp:
+            smtp.ehlo()
+            smtp.starttls()
+            smtp.login(config.SMTP_USER, config.SMTP_PASSWORD)
+            smtp.sendmail(config.EMAIL_FROM, recipients, msg.as_string())
+
+        print(f" -> Failure alert emailed to {config.EMAIL_TO}.")
+
+    except Exception as exc:
+        print(f" -> WARNING: Failed to send failure alert email: {exc}")
 
 def _follow_redirects_verbose(session, url, method="GET", data=None, headers=None, max_hops=10):
     extra_headers = headers or {}
@@ -257,6 +307,9 @@ def book_tee_time(session, bridge_url, target_date, target_time):
         return False
 
 if __name__ == "__main__":
+    log_buffer = io.StringIO()
+    sys.stdout = _TeeStream(sys.stdout, log_buffer)
+
     parser = argparse.ArgumentParser(description="828ers HDID Auto Booker")
     parser.add_argument("--tuesday", action="store_true")
     parser.add_argument("--friday",  action="store_true")
@@ -287,6 +340,8 @@ if __name__ == "__main__":
 
         target_time = resolve_target_time(target_date, default_time)
 
+    booking_day = "Tuesday" if args.tuesday else ("Friday" if args.friday else "Test")
+
     print(f"=== 828ers Auto-Booker {'[TEST MODE]' if is_test else ''} ===")
     print(f"Targeting: {target_date} @ {target_time}\n")
 
@@ -294,20 +349,40 @@ if __name__ == "__main__":
         my_session, secure_referer = hdid_login(target_date)
     except Exception as e:
         print(f"CRITICAL: {e}")
+        if not is_test:
+            send_failure_email(
+                f"828ers HDID Booker - FAILED to book {target_date} ({booking_day})",
+                f"Login/setup failed before any booking attempt could be made.\n\n"
+                f"Target: {target_date} @ {target_time}\n\n"
+                f"=== RUN LOG ===\n{log_buffer.getvalue()}"
+            )
         sys.exit(1)
 
     MAX_ATTEMPTS = 1 if is_test else 60
+    booked = False
     for attempt in range(1, MAX_ATTEMPTS + 1):
         if not is_test:
             print(f"--- Attempt {attempt} of {MAX_ATTEMPTS} ---")
 
         try:
             if book_tee_time(my_session, secure_referer, target_date, target_time):
-                sys.exit(0)
+                booked = True
+                break
         except Exception as e:
             print(f" -> Error during attempt: {e}")
 
         if attempt < MAX_ATTEMPTS:
             time.sleep(2)
 
+    if booked:
+        sys.exit(0)
+
     print("\n[!] Finished all attempts.")
+    if not is_test:
+        send_failure_email(
+            f"828ers HDID Booker - FAILED to book {target_date} ({booking_day})",
+            f"All {MAX_ATTEMPTS} booking attempts failed.\n\n"
+            f"Target: {target_date} @ {target_time}\n\n"
+            f"=== RUN LOG ===\n{log_buffer.getvalue()}"
+        )
+    sys.exit(1)

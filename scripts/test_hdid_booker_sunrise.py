@@ -2,7 +2,7 @@ import os
 import sys
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -21,6 +21,12 @@ def install_dependency_stubs() -> None:
     config.__dict__.setdefault("GOLF_CLUB_LATITUDE", 54.320663)
     config.__dict__.setdefault("GOLF_CLUB_LONGITUDE", -4.387301)
     config.__dict__.setdefault("GOLF_CLUB_TZID", "Europe/Isle_of_Man")
+    config.__dict__.setdefault("SMTP_HOST", "smtp.example.com")
+    config.__dict__.setdefault("SMTP_PORT", 587)
+    config.__dict__.setdefault("SMTP_USER", "alerts@example.com")
+    config.__dict__.setdefault("SMTP_PASSWORD", "unused")
+    config.__dict__.setdefault("EMAIL_FROM", "alerts@example.com")
+    config.__dict__.setdefault("EMAIL_TO", "you@example.com")
     sys.modules["config"] = config
 
     class RequestException(Exception):
@@ -39,7 +45,7 @@ def install_dependency_stubs() -> None:
 
 install_dependency_stubs()
 
-from hdid_booker import fetch_sunrise_time, resolve_target_time, round_up_to_slot
+from hdid_booker import fetch_sunrise_time, resolve_target_time, round_up_to_slot, send_failure_email
 
 
 class FakeResponse:
@@ -127,6 +133,30 @@ class FetchSunriseTimeTests(unittest.TestCase):
             return_value=FakeResponse({"status": "OK", "results": {}}),
         ):
             self.assertIsNone(fetch_sunrise_time("2026-12-15"))
+
+
+class SendFailureEmailTests(unittest.TestCase):
+    def test_sends_via_smtp_with_configured_credentials(self) -> None:
+        fake_smtp = MagicMock()
+        fake_smtp.__enter__.return_value = fake_smtp
+
+        with patch("hdid_booker.smtplib.SMTP", return_value=fake_smtp) as smtp_ctor:
+            send_failure_email("Booking failed", "All attempts failed.")
+
+        smtp_ctor.assert_called_once_with("smtp.example.com", 587, timeout=15)
+        fake_smtp.login.assert_called_once_with("alerts@example.com", "unused")
+        fake_smtp.sendmail.assert_called_once()
+        sender, recipients, raw_message = fake_smtp.sendmail.call_args[0]
+        self.assertEqual(sender, "alerts@example.com")
+        self.assertEqual(recipients, ["you@example.com"])
+        self.assertIn("All attempts failed.", raw_message)
+
+    def test_smtp_failure_is_swallowed_not_raised(self) -> None:
+        with patch("hdid_booker.smtplib.SMTP", side_effect=OSError("connection refused")):
+            try:
+                send_failure_email("Booking failed", "All attempts failed.")
+            except Exception as exc:  # pragma: no cover - failure path under test
+                self.fail(f"send_failure_email raised unexpectedly: {exc}")
 
 
 if __name__ == "__main__":
