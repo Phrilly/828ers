@@ -73,8 +73,8 @@ function golf_update_latest_winner_hero_image() {
             'portrait'  => 'https://828ers.im/wp-content/uploads/2026/03/Adder-Portrait.png' 
         ],
         'tie' => [ 
-            'landscape' => 'https://828ers.im/wp-content/uploads/2026/01/background5.jpg', 
-            'portrait'  => 'https://828ers.im/wp-content/uploads/2026/01/background6.jpg' 
+            'landscape' => 'https://828ers.im/wp-content/uploads/2026/12/AllHeadsLandscape.png', 
+            'portrait'  => 'https://828ers.im/wp-content/uploads/2026/12/AllHeadsPortrait-scaled.png' 
         ],
     ];
 
