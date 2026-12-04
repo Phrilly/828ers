@@ -57,16 +57,16 @@ function golf_update_latest_winner_hero_image() {
     // 4. Map keys to Hero Image URLs
     $hero_images = [
         1 => [ 
-            'landscape' => 'https://828ers.im/wp-content/uploads/2026/03/Fluked-One.png', 
-            'portrait'  => 'https://828ers.im/wp-content/uploads/2026/03/Fluked-Portrait.png' 
+            'landscape' => 'https://828ers.im/wp-content/uploads/2026/12/WhichTreeLandscape-scaled.png', 
+            'portrait'  => 'https://828ers.im/wp-content/uploads/2026/12/WhichTreePortrait-scaled.jpg' 
         ],
         2 => [ 
             'landscape' => 'https://828ers.im/wp-content/uploads/2026/03/Proper-Golfer.png', 
             'portrait'  => 'https://828ers.im/wp-content/uploads/2026/03/Proper-Portrait.png' 
         ],
         3 => [ 
-            'landscape' => 'https://828ers.im/wp-content/uploads/2026/09/Gemini_Generated_Image_a04zo0a04zo0a04z.png',
-            'portrait'  => 'https://828ers.im/wp-content/uploads/2026/09/Gemini_Generated_Image_oyp0lioyp0lioyp0.png'
+            'landscape' => 'https://828ers.im/wp-content/uploads/2026/03/Peoples-Champ-Young-scaled.jpg',
+            'portrait'  => 'https://828ers.im/wp-content/uploads/2026/03/Peoples-Portrait-Young-scaled.png'
         ],
         4 => [ 
             'landscape' => 'https://828ers.im/wp-content/uploads/2026/03/Adder.png', 
