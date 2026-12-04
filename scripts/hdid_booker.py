@@ -135,13 +135,18 @@ def fetch_sunrise_time(target_date: str) -> "tuple[int, int] | None":
         print(" -> WARNING: Sunrise API response missing 'sunrise' field. Using default time.")
         return None
 
-    try:
-        sunrise_dt = datetime.fromisoformat(sunrise_raw)
-    except ValueError as exc:
-        print(f" -> WARNING: Could not parse sunrise time '{sunrise_raw}' ({exc}). Using default time.")
+    # Parsed with a regex rather than datetime.fromisoformat(), which is
+    # unavailable on the server's Python 3.6 (fromisoformat was added in
+    # 3.7, and its %z strptime fallback can't parse colon-separated
+    # offsets like "+00:00" on 3.6 either). The API already localizes the
+    # sunrise time to GOLF_CLUB_TZID, so the hour/minute here are already
+    # the correct local wall-clock values -- no timezone math is needed.
+    match = re.match(r"^\d{4}-\d{2}-\d{2}T(\d{2}):(\d{2}):\d{2}", sunrise_raw)
+    if not match:
+        print(f" -> WARNING: Could not parse sunrise time '{sunrise_raw}'. Using default time.")
         return None
 
-    return sunrise_dt.hour, sunrise_dt.minute
+    return int(match.group(1)), int(match.group(2))
 
 
 def round_up_to_slot(hour: int, minute: int) -> int:
