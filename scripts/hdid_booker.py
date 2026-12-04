@@ -3,6 +3,7 @@ import argparse
 import io
 import time
 import smtplib
+import traceback
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 import requests
@@ -311,7 +312,7 @@ def book_tee_time(session, bridge_url, target_date, target_time):
         print(" -> FAILED during final confirmation step.")
         return False
 
-if __name__ == "__main__":
+def main(argv=None):
     log_buffer = io.StringIO()
     sys.stdout = _TeeStream(sys.stdout, log_buffer)
 
@@ -319,75 +320,90 @@ if __name__ == "__main__":
     parser.add_argument("--tuesday", action="store_true")
     parser.add_argument("--friday",  action="store_true")
     parser.add_argument("--test",    action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if not any([args.tuesday, args.friday, args.test]):
         print("Error: Use --tuesday, --friday, or --test")
         sys.exit(1)
 
-    if args.test:
-        target_date_obj = datetime.today() + timedelta(days=14)
-        target_date     = target_date_obj.strftime("%Y-%m-%d")
-        target_time     = "17:52"
-        is_test         = True
-    else:
-        target_date_obj = datetime.today() + timedelta(days=DAYS_IN_ADVANCE)
-        target_date     = target_date_obj.strftime("%Y-%m-%d")
-        is_test         = False
-        if args.tuesday:
-            default_time, expected_weekday = "08:32", 1
-        else:
-            default_time, expected_weekday = "08:00", 4
-
-        if target_date_obj.weekday() != expected_weekday:
-            print(f"CRITICAL: Target date {target_date} is not the correct weekday. Aborting.")
-            sys.exit(1)
-
-        target_time = resolve_target_time(target_date, default_time)
-
+    is_test     = args.test
     booking_day = "Tuesday" if args.tuesday else ("Friday" if args.friday else "Test")
+    target_date = None
+    target_time = None
 
-    print(f"=== 828ers Auto-Booker {'[TEST MODE]' if is_test else ''} ===")
-    print(f"Targeting: {target_date} @ {target_time}\n")
-
+    # Everything from here on is wrapped in one handler so that ANY
+    # unexpected crash (sunrise lookup, login, booking attempts, etc.)
+    # still reaches send_failure_email() -- not just the two specific
+    # failure points this used to check individually. An earlier crash
+    # inside resolve_target_time() slipped through uncaught and sent no
+    # alert at all, which is exactly the gap this closes.
     try:
+        if args.test:
+            target_date_obj = datetime.today() + timedelta(days=14)
+            target_date     = target_date_obj.strftime("%Y-%m-%d")
+            target_time     = "17:52"
+        else:
+            target_date_obj = datetime.today() + timedelta(days=DAYS_IN_ADVANCE)
+            target_date     = target_date_obj.strftime("%Y-%m-%d")
+            if args.tuesday:
+                default_time, expected_weekday = "08:32", 1
+            else:
+                default_time, expected_weekday = "08:00", 4
+
+            if target_date_obj.weekday() != expected_weekday:
+                print(f"CRITICAL: Target date {target_date} is not the correct weekday. Aborting.")
+                sys.exit(1)
+
+            target_time = resolve_target_time(target_date, default_time)
+
+        print(f"=== 828ers Auto-Booker {'[TEST MODE]' if is_test else ''} ===")
+        print(f"Targeting: {target_date} @ {target_time}\n")
+
         my_session, secure_referer = hdid_login(target_date)
-    except Exception as e:
-        print(f"CRITICAL: {e}")
+
+        MAX_ATTEMPTS = 1 if is_test else 60
+        booked = False
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            if not is_test:
+                print(f"--- Attempt {attempt} of {MAX_ATTEMPTS} ---")
+
+            try:
+                if book_tee_time(my_session, secure_referer, target_date, target_time):
+                    booked = True
+                    break
+            except Exception as e:
+                print(f" -> Error during attempt: {e}")
+
+            if attempt < MAX_ATTEMPTS:
+                time.sleep(2)
+
+        if booked:
+            sys.exit(0)
+
+        print("\n[!] Finished all attempts.")
         if not is_test:
             send_failure_email(
                 f"828ers HDID Booker - FAILED to book {target_date} ({booking_day})",
-                f"Login/setup failed before any booking attempt could be made.\n\n"
+                f"All {MAX_ATTEMPTS} booking attempts failed.\n\n"
                 f"Target: {target_date} @ {target_time}\n\n"
                 f"=== RUN LOG ===\n{log_buffer.getvalue()}"
             )
         sys.exit(1)
 
-    MAX_ATTEMPTS = 1 if is_test else 60
-    booked = False
-    for attempt in range(1, MAX_ATTEMPTS + 1):
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(f"CRITICAL: Unhandled error: {exc}")
         if not is_test:
-            print(f"--- Attempt {attempt} of {MAX_ATTEMPTS} ---")
+            send_failure_email(
+                f"828ers HDID Booker - FAILED to book {target_date or '(date not resolved)'} ({booking_day})",
+                f"An unexpected error crashed the run before it could finish.\n\n"
+                f"Target: {target_date or '(not resolved)'} @ {target_time or '(not resolved)'}\n\n"
+                f"=== RUN LOG ===\n{log_buffer.getvalue()}\n\n"
+                f"=== EXCEPTION ===\n{traceback.format_exc()}"
+            )
+        sys.exit(1)
 
-        try:
-            if book_tee_time(my_session, secure_referer, target_date, target_time):
-                booked = True
-                break
-        except Exception as e:
-            print(f" -> Error during attempt: {e}")
 
-        if attempt < MAX_ATTEMPTS:
-            time.sleep(2)
-
-    if booked:
-        sys.exit(0)
-
-    print("\n[!] Finished all attempts.")
-    if not is_test:
-        send_failure_email(
-            f"828ers HDID Booker - FAILED to book {target_date} ({booking_day})",
-            f"All {MAX_ATTEMPTS} booking attempts failed.\n\n"
-            f"Target: {target_date} @ {target_time}\n\n"
-            f"=== RUN LOG ===\n{log_buffer.getvalue()}"
-        )
-    sys.exit(1)
+if __name__ == "__main__":
+    main()

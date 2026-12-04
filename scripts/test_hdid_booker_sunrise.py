@@ -45,6 +45,7 @@ def install_dependency_stubs() -> None:
 
 install_dependency_stubs()
 
+import hdid_booker
 from hdid_booker import fetch_sunrise_time, resolve_target_time, round_up_to_slot, send_failure_email
 
 
@@ -157,6 +158,66 @@ class SendFailureEmailTests(unittest.TestCase):
                 send_failure_email("Booking failed", "All attempts failed.")
             except Exception as exc:  # pragma: no cover - failure path under test
                 self.fail(f"send_failure_email raised unexpectedly: {exc}")
+
+
+class MainCrashHandlingTests(unittest.TestCase):
+    """
+    Exercises main() with hdid_login/book_tee_time/resolve_target_time
+    fully mocked -- these tests must never perform a real network
+    request against the live HowDidIDo/ClubV1 booking site.
+    """
+
+    def test_crash_before_login_still_sends_failure_email(self) -> None:
+        # Reproduces the production incident: an unhandled exception while
+        # resolving the target time (e.g. the Python 3.6 fromisoformat bug)
+        # used to crash with no email sent at all.
+        with patch.object(hdid_booker, "resolve_target_time", side_effect=RuntimeError("boom")), \
+             patch.object(hdid_booker, "hdid_login") as mock_login, \
+             patch.object(hdid_booker, "send_failure_email") as mock_email:
+            with self.assertRaises(SystemExit) as ctx:
+                hdid_booker.main(["--friday"])
+
+        self.assertEqual(ctx.exception.code, 1)
+        mock_login.assert_not_called()
+        mock_email.assert_called_once()
+        subject, body = mock_email.call_args[0]
+        self.assertIn("FAILED to book", subject)
+        self.assertIn("boom", body)
+
+    def test_crash_during_test_mode_does_not_email(self) -> None:
+        with patch.object(hdid_booker, "hdid_login", side_effect=RuntimeError("boom")), \
+             patch.object(hdid_booker, "send_failure_email") as mock_email:
+            with self.assertRaises(SystemExit) as ctx:
+                hdid_booker.main(["--test"])
+
+        self.assertEqual(ctx.exception.code, 1)
+        mock_email.assert_not_called()
+
+    def test_exhausted_attempts_sends_failure_email(self) -> None:
+        with patch.object(hdid_booker, "resolve_target_time", return_value="08:00"), \
+             patch.object(hdid_booker, "hdid_login", return_value=(MagicMock(), "http://example.com")), \
+             patch.object(hdid_booker, "book_tee_time", return_value=False), \
+             patch.object(hdid_booker, "time") as mock_time, \
+             patch.object(hdid_booker, "send_failure_email") as mock_email:
+            with self.assertRaises(SystemExit) as ctx:
+                hdid_booker.main(["--friday"])
+
+        self.assertEqual(ctx.exception.code, 1)
+        mock_email.assert_called_once()
+        subject, body = mock_email.call_args[0]
+        self.assertIn("FAILED to book", subject)
+        self.assertIn("60 booking attempts failed", body)
+
+    def test_successful_booking_exits_zero_without_emailing(self) -> None:
+        with patch.object(hdid_booker, "resolve_target_time", return_value="08:00"), \
+             patch.object(hdid_booker, "hdid_login", return_value=(MagicMock(), "http://example.com")), \
+             patch.object(hdid_booker, "book_tee_time", return_value=True), \
+             patch.object(hdid_booker, "send_failure_email") as mock_email:
+            with self.assertRaises(SystemExit) as ctx:
+                hdid_booker.main(["--friday"])
+
+        self.assertEqual(ctx.exception.code, 0)
+        mock_email.assert_not_called()
 
 
 if __name__ == "__main__":
