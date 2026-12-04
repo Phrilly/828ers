@@ -196,7 +196,7 @@ class MainCrashHandlingTests(unittest.TestCase):
     def test_exhausted_attempts_sends_failure_email(self) -> None:
         with patch.object(hdid_booker, "resolve_target_time", return_value="08:00"), \
              patch.object(hdid_booker, "hdid_login", return_value=(MagicMock(), "http://example.com")), \
-             patch.object(hdid_booker, "book_tee_time", return_value=False), \
+             patch.object(hdid_booker, "book_tee_time", return_value=hdid_booker.BOOKING_ERROR), \
              patch.object(hdid_booker, "time") as mock_time, \
              patch.object(hdid_booker, "send_failure_email") as mock_email:
             with self.assertRaises(SystemExit) as ctx:
@@ -211,13 +211,93 @@ class MainCrashHandlingTests(unittest.TestCase):
     def test_successful_booking_exits_zero_without_emailing(self) -> None:
         with patch.object(hdid_booker, "resolve_target_time", return_value="08:00"), \
              patch.object(hdid_booker, "hdid_login", return_value=(MagicMock(), "http://example.com")), \
-             patch.object(hdid_booker, "book_tee_time", return_value=True), \
+             patch.object(hdid_booker, "book_tee_time", return_value=hdid_booker.BOOKING_SUCCESS), \
              patch.object(hdid_booker, "send_failure_email") as mock_email:
             with self.assertRaises(SystemExit) as ctx:
                 hdid_booker.main(["--friday"])
 
         self.assertEqual(ctx.exception.code, 0)
         mock_email.assert_not_called()
+
+    def test_falls_back_to_next_nearest_slot_when_taken(self) -> None:
+        # The exact target slot (08:00) is taken, so it should move to the
+        # next-nearest candidate (08:08) and succeed there without ever
+        # going earlier than the 08:00 floor.
+        booking_calls = []
+
+        def fake_book_tee_time(session, bridge_url, target_date, target_time):
+            booking_calls.append(target_time)
+            if target_time == "08:00":
+                return hdid_booker.BOOKING_SLOT_TAKEN
+            return hdid_booker.BOOKING_SUCCESS
+
+        with patch.object(hdid_booker, "resolve_target_time", return_value="08:00"), \
+             patch.object(hdid_booker, "hdid_login", return_value=(MagicMock(), "http://example.com")), \
+             patch.object(hdid_booker, "book_tee_time", side_effect=fake_book_tee_time), \
+             patch.object(hdid_booker, "time"), \
+             patch.object(hdid_booker, "send_failure_email") as mock_email:
+            with self.assertRaises(SystemExit) as ctx:
+                hdid_booker.main(["--friday"])
+
+        self.assertEqual(ctx.exception.code, 0)
+        mock_email.assert_not_called()
+        self.assertEqual(booking_calls[0], "08:00")
+        self.assertEqual(booking_calls[1], "08:08")
+
+    def test_not_released_keeps_retrying_same_slot(self) -> None:
+        # A "not yet released" result is a timing issue, not unavailability,
+        # so it must keep retrying the SAME slot rather than advancing to
+        # a fallback candidate.
+        booking_calls = []
+
+        def fake_book_tee_time(session, bridge_url, target_date, target_time):
+            booking_calls.append(target_time)
+            if len(booking_calls) < 3:
+                return hdid_booker.BOOKING_NOT_RELEASED
+            return hdid_booker.BOOKING_SUCCESS
+
+        with patch.object(hdid_booker, "resolve_target_time", return_value="08:00"), \
+             patch.object(hdid_booker, "hdid_login", return_value=(MagicMock(), "http://example.com")), \
+             patch.object(hdid_booker, "book_tee_time", side_effect=fake_book_tee_time), \
+             patch.object(hdid_booker, "time"), \
+             patch.object(hdid_booker, "send_failure_email") as mock_email:
+            with self.assertRaises(SystemExit) as ctx:
+                hdid_booker.main(["--friday"])
+
+        self.assertEqual(ctx.exception.code, 0)
+        mock_email.assert_not_called()
+        self.assertEqual(booking_calls, ["08:00", "08:00", "08:00"])
+
+    def test_all_candidates_taken_keeps_retrying_furthest_then_emails(self) -> None:
+        with patch.object(hdid_booker, "resolve_target_time", return_value="08:00"), \
+             patch.object(hdid_booker, "hdid_login", return_value=(MagicMock(), "http://example.com")), \
+             patch.object(hdid_booker, "book_tee_time", return_value=hdid_booker.BOOKING_SLOT_TAKEN), \
+             patch.object(hdid_booker, "time"), \
+             patch.object(hdid_booker, "send_failure_email") as mock_email:
+            with self.assertRaises(SystemExit) as ctx:
+                hdid_booker.main(["--friday"])
+
+        self.assertEqual(ctx.exception.code, 1)
+        mock_email.assert_called_once()
+        subject, body = mock_email.call_args[0]
+        self.assertIn("FAILED to book", subject)
+        # Fallback floor is 08:00 (Friday default), so no candidate should
+        # ever go below it even though SLOT_TAKEN keeps advancing the index.
+        self.assertNotIn("07:", body)
+
+
+class GenerateCandidateSlotsTests(unittest.TestCase):
+    def test_orders_target_first_then_closest_neighbours_both_directions(self) -> None:
+        candidates = hdid_booker.generate_candidate_slots("08:40", "08:00", max_extra_slots=2)
+        self.assertEqual(candidates, ["08:40", "08:48", "08:32", "08:56", "08:24"])
+
+    def test_never_produces_a_slot_earlier_than_the_floor(self) -> None:
+        candidates = hdid_booker.generate_candidate_slots("08:08", "08:00", max_extra_slots=3)
+        self.assertNotIn("07:56", candidates)
+        self.assertNotIn("07:48", candidates)
+        for candidate in candidates:
+            hour, minute = (int(part) for part in candidate.split(":"))
+            self.assertGreaterEqual(hour * 60 + minute, 8 * 60)
 
 
 if __name__ == "__main__":

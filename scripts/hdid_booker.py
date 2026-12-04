@@ -34,6 +34,11 @@ SUNRISE_API_URL              = "https://api.sunrise-sunset.org/json"
 BOOKING_SLOT_START_MINUTES   = 8 * 60  # 08:00
 BOOKING_SLOT_INTERVAL_MINUTES = 8
 
+# If the sunrise-computed slot is already taken by another member, try
+# this many extra slots away (closest first, both directions) before
+# giving up. 3 extra slots each direction covers up to 24 minutes away.
+MAX_EXTRA_SLOTS_TO_TRY = 3
+
 
 class _TeeStream:
     """
@@ -189,6 +194,40 @@ def resolve_target_time(target_date: str, default_time: str) -> str:
     return f"{final_minutes // 60:02d}:{final_minutes % 60:02d}"
 
 
+# book_tee_time() outcomes. SLOT_TAKEN means another member already holds
+# that exact slot (permanent for the day, worth trying a nearby slot
+# instead); NOT_RELEASED means the timesheet simply hasn't opened for
+# booking yet (worth retrying the same slot); ERROR covers anything else.
+BOOKING_SUCCESS      = "BOOKED"
+BOOKING_SLOT_TAKEN   = "SLOT_TAKEN"
+BOOKING_NOT_RELEASED = "NOT_RELEASED"
+BOOKING_ERROR        = "ERROR"
+
+
+def generate_candidate_slots(target_time: str, floor_time: str, max_extra_slots: int) -> list:
+    """
+    Builds an ordered list of "HH:MM" slots to try if `target_time` is
+    already taken: the target itself first, then alternating
+    later/earlier neighbours (closest first) on the 8-minute booking
+    grid, up to `max_extra_slots` in each direction. Candidates earlier
+    than `floor_time` are skipped so a fallback never books earlier than
+    the original default slot.
+    """
+    target_minutes = int(target_time[:2]) * 60 + int(target_time[3:5])
+    floor_minutes  = int(floor_time[:2]) * 60 + int(floor_time[3:5])
+
+    candidate_minutes = [target_minutes]
+    for step in range(1, max_extra_slots + 1):
+        later = target_minutes + step * BOOKING_SLOT_INTERVAL_MINUTES
+        candidate_minutes.append(later)
+
+        earlier = target_minutes - step * BOOKING_SLOT_INTERVAL_MINUTES
+        if earlier >= floor_minutes:
+            candidate_minutes.append(earlier)
+
+    return [f"{minutes // 60:02d}:{minutes % 60:02d}" for minutes in candidate_minutes]
+
+
 def hdid_login(target_date):
     session = requests.Session()
     session.headers.update({
@@ -237,6 +276,12 @@ def hdid_login(target_date):
     return session, r_bridge.url
 
 def book_tee_time(session, bridge_url, target_date, target_time):
+    """
+    Attempts to lock and confirm `target_time` on `target_date`. Returns
+    one of BOOKING_SUCCESS, BOOKING_SLOT_TAKEN, BOOKING_NOT_RELEASED, or
+    BOOKING_ERROR so the caller can decide whether to retry the same
+    slot or fall back to a nearby one.
+    """
     datetime_str = f"{target_date}T{target_time}"
     LOCK_URL     = f"{CLUB_BASE}/HDIDBooking/BookingAdd"
 
@@ -255,7 +300,7 @@ def book_tee_time(session, bridge_url, target_date, target_time):
 
     if r_lock.status_code == 500:
         print(" -> FAILED: Server returned HTTP 500.")
-        return False
+        return BOOKING_ERROR
 
     soup = BeautifulSoup(r_lock.text, "html.parser")
     
@@ -269,11 +314,13 @@ def book_tee_time(session, bridge_url, target_date, target_time):
         text_lower = r_lock.text.lower()
         if "already been booked" in text_lower:
             print(" -> FAILED: That slot is already taken.")
+            return BOOKING_SLOT_TAKEN
         elif "locked" in text_lower or "available at 07:00" in text_lower:
             print(" -> FAILED: Timesheet locked / not yet released.")
+            return BOOKING_NOT_RELEASED
         else:
             print(" -> FAILED: Form not found (Permission Denied or Unknown error).")
-        return False
+            return BOOKING_ERROR
 
     payload = {inp.get("name"): inp.get("value", "") for inp in form.find_all("input") if inp.get("name")}
     print(f" -> Time LOCKED. BookingLockId: {payload.get('BookingLockId')}")
@@ -307,10 +354,10 @@ def book_tee_time(session, bridge_url, target_date, target_time):
     text_lower = r_confirm.text.lower()
     if '"response":"ok"' in text_lower or "bookingaddcomplete" in text_lower or "booking confirmed" in text_lower:
         print(" -> SUCCESS! Tee time officially booked.")
-        return True
+        return BOOKING_SUCCESS
     else:
         print(" -> FAILED during final confirmation step.")
-        return False
+        return BOOKING_ERROR
 
 def main(argv=None):
     log_buffer = io.StringIO()
@@ -361,30 +408,52 @@ def main(argv=None):
 
         my_session, secure_referer = hdid_login(target_date)
 
+        if is_test:
+            candidates = [target_time]
+        else:
+            candidates = generate_candidate_slots(target_time, default_time, MAX_EXTRA_SLOTS_TO_TRY)
+            print(f" -> Candidate slots if {target_time} is taken (closest first): {', '.join(candidates)}\n")
+
+        candidate_index = 0
+        current_time    = candidates[candidate_index]
+
         MAX_ATTEMPTS = 1 if is_test else 60
-        booked = False
+        booked      = False
+        booked_time = None
         for attempt in range(1, MAX_ATTEMPTS + 1):
             if not is_test:
-                print(f"--- Attempt {attempt} of {MAX_ATTEMPTS} ---")
+                print(f"--- Attempt {attempt} of {MAX_ATTEMPTS} (slot {current_time}) ---")
 
             try:
-                if book_tee_time(my_session, secure_referer, target_date, target_time):
-                    booked = True
-                    break
+                status = book_tee_time(my_session, secure_referer, target_date, current_time)
             except Exception as e:
                 print(f" -> Error during attempt: {e}")
+                status = BOOKING_ERROR
+
+            if status == BOOKING_SUCCESS:
+                booked      = True
+                booked_time = current_time
+                break
+
+            if status == BOOKING_SLOT_TAKEN and candidate_index < len(candidates) - 1:
+                candidate_index += 1
+                current_time = candidates[candidate_index]
+                print(f" -> Slot taken; trying next nearest slot: {current_time}")
 
             if attempt < MAX_ATTEMPTS:
                 time.sleep(2)
 
         if booked:
+            if booked_time != target_time:
+                print(f"\n[!] Booked fallback slot {booked_time} (originally targeting {target_time}).")
             sys.exit(0)
 
         print("\n[!] Finished all attempts.")
         if not is_test:
             send_failure_email(
                 f"828ers HDID Booker - FAILED to book {target_date} ({booking_day})",
-                f"All {MAX_ATTEMPTS} booking attempts failed.\n\n"
+                f"All {MAX_ATTEMPTS} booking attempts failed across {len(candidates)} candidate "
+                f"slot(s): {', '.join(candidates)}.\n\n"
                 f"Target: {target_date} @ {target_time}\n\n"
                 f"=== RUN LOG ===\n{log_buffer.getvalue()}"
             )
